@@ -18,12 +18,11 @@ This end-to-end ELT pipeline extracts daily event data from Amplitude via its Ex
 
 ```mermaid
 flowchart LR
-    A["Amplitude Export API"] -->|Python Extract| B["AWS S3<br/>SSE-KMS"]
-    K["Kestra<br/>Daily 09:15 UTC"] -.->|Orchestrates| A
-    B -->|"S3 Event Notification<br/>Snowpipe"| C[("Snowflake<br/>Raw Table")]
-    C -->|"Streams & Tasks<br/>09:30 UK"| D["Snowflake Native<br/>Base -> Silver -> Gold"]
-    C -->|"dbt Incremental Models"| E["dbt Pipeline<br/>Staging -> Intermediate -> Marts"]
-    E -->|"Generic & Singular Tests"| F[("Analytics-Ready<br/>Session Mart")]
+    K["Kestra<br/>(Daily 09:15 UTC)"] -.->|"Triggers daily"| A
+    A["Amplitude Export API"] -->|"Extract & upload<br/>(Python)"| B["AWS S3<br/>(Encrypted)"]
+    B -->|"Auto-ingest<br/>(Snowpipe)"| C[("Snowflake<br/>Raw Table")]
+    C -->|"Transform<br/>(Streams & Tasks)"| D["Snowflake Native<br/>Base -> Silver -> Gold"]
+    C -->|"Transform & test<br/>(dbt)"| E["dbt Models<br/>Staging -> Intermediate -> Marts"]
 ```
 
 ---
