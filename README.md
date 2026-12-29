@@ -18,12 +18,13 @@ This end-to-end ELT pipeline extracts daily event data from Amplitude via its Ex
 
 ```mermaid
 flowchart LR
-    A[Amplitude Export API] -->|Python Extract| B[AWS S3<br/>SSE-KMS]
-    K[Kestra<br/>Daily 09:15 UK] -.->|Orchestrates| A
-    B -->|S3 Event Notification<br/>Snowpipe| C[(Snowflake<br/>Raw Table)]
-    C -->|Streams & Tasks<br/>09:30 UK| D[Snowflake Native<br/>Base → Silver → Gold]
-    C -->|dbt Incremental Models| E[dbt Pipeline<br/>Staging → Intermediate → Marts]
-    E -->|Generic & Singular Tests| F[(Analytics-Ready<br/>Session Mart)]
+    A["Amplitude Export API"] -->|Python Extract| B["AWS S3<br/>SSE-KMS"]
+    K["Kestra<br/>Daily 09:15 UTC"] -.->|Orchestrates| A
+    B -->|"S3 Event Notification<br/>Snowpipe"| C[("Snowflake<br/>Raw Table")]
+    C -->|"Streams & Tasks<br/>09:30 UK"| D["Snowflake Native<br/>Base -> Silver -> Gold"]
+    C -->|"dbt Incremental Models"| E["dbt Pipeline<br/>Staging -> Intermediate -> Marts"]
+    E -->|"Generic & Singular Tests"| F[("Analytics-Ready<br/>Session Mart")]
+```
 
 ---
 
@@ -48,12 +49,12 @@ The extraction script (`modules/extract_function.py`) is responsible for retriev
 
 Instead of hardcoded values, the script is designed for automated daily runs and features error handling. The extraction process is broken down into the following sections:
 
-* **Dynamic Date Configuration:** The script calculates a midnight-to-midnight time range for the previous day, generating file labels that combine the data's date and the extraction timestamp.
-* **API Request & Retry Logic:** Connects to the Export API using HTTP Basic Authentication. It features a `while` loop with doubling backoff to handle rate limits (429) and server errors (500+), and exiting if no data exists for the selected time range (404).
-* **Data Unpacking & Decompression:** Amplitude returns a compressed ZIP containing nested, dynamically named folders with `.gz` files. The script downloads the ZIP, saved and unpacks it into a temporary directory, loops through the nested folders, and decompresses the binary `.gz` files into `.json` formats. The temporary directory is cleaned up after the JSONs have been extracted safely.
-* **Logging & Cleanup:** Every API attempt, status code, and file extraction is recorded with a timestamp in a local `logs/` directory for full auditability. Upon successful extraction, the script automatically deletes the temporary directories and leftover compressed files.
+- **Dynamic Date Configuration:** The script calculates a midnight-to-midnight time range for the previous day, generating file labels that combine the data's date and the extraction timestamp.
+- **API Request & Retry Logic:** Connects to the Export API using HTTP Basic Authentication. It features a `while` loop with doubling backoff to handle rate limits (429) and server errors (500+), and exiting if no data exists for the selected time range (404).
+- **Data Unpacking & Decompression:** Amplitude returns a compressed ZIP containing nested, dynamically named folders with `.gz` files. The script downloads the ZIP, saved and unpacks it into a temporary directory, loops through the nested folders, and decompresses the binary `.gz` files into `.json` formats. The temporary directory is cleaned up after the JSONs have been extracted safely.
+- **Logging & Cleanup:** Every API attempt, status code, and file extraction is recorded with a timestamp in a local `logs/` directory for full auditability. Upon successful extraction, the script automatically deletes the temporary directories and leftover compressed files.
 
-*(Note: The `modules/extract_function.py` file contains line-by-line comments to help understand exactly how the code works.)*
+_(Note: The `modules/extract_function.py` file contains line-by-line comments to help understand exactly how the code works.)_
 
 ---
 
@@ -68,7 +69,7 @@ The loading phase transfers the extracted local JSON files into a secure AWS S3 
 - **Python Loading Script (`modules/load_function.py`):**
   - **Automated Uploads:** Uses the `boto3` library to securely connect to AWS. The script iterates through the local `raw_json` directory and pushes each file to the S3 bucket.
   - **Safe Cleanup & Logging:** Wrapped in `try/except` blocks, the script only deletes the local JSON files if the S3 upload is successful. Every step is tracked via the `logging` module in case debugging is required.
-  - *(Note: The `modules/load_function.py` file contains line-by-line comments to help understand exactly how the code works.)*
+  - _(Note: The `modules/load_function.py` file contains line-by-line comments to help understand exactly how the code works.)_
 
 - **Snowflake Integration:**
   - **Storage Integration:** Created a `STORAGE INTEGRATION` to link Snowflake to S3. To secure the connection, the generated Snowflake External ID was passed back into the AWS IAM Role's Trust Policy.
@@ -126,7 +127,7 @@ Once the raw JSON payloads lands in Snowflake via Snowpipe, an automated medalli
   - **Chained Execution:** Automated via three dependent Snowflake Tasks: `run_base_refresh` runs daily at `09:30` UK time (`USING CRON 30 9 * * * Europe/London`), followed sequentially by `run_silver_refresh` and `run_gold_refresh` via `AFTER` dependencies.
   - **Zero-Waste Compute:** Every task is guarded by `WHEN system$stream_has_data(...)`, skipping execution without spinning up the warehouse whenever a stream is empty. Verified via `TASK_HISTORY()`, full end-to-end daily runs complete in ~17 seconds, while empty runs register as `SKIPPED` at zero compute cost.
 
-*(Note: The `snowflake_transformation.sql` script contains the full SQL for more detail.)*
+_(Note: The `snowflake_transformation.sql` script contains the full SQL for more detail.)_
 
 ---
 
@@ -140,7 +141,7 @@ The transformation layer was also built in **dbt** across `staging`, `intermedia
   - **Marts Layer (`session_aggregations`):** Aggregates events into session-level metrics (`event_count`, `session_start_time`, `session_end_time`, `session_duration_minutes`) joined with user location (`country`, `city`). Uses a composite surrogate key (`session_key`) hashed from `(session_id, amplitude_id, device_type)` via `dbt_utils.generate_surrogate_key` to prevent cross-user millisecond `session_id` collisions and handle `NULL` device types safely in tests and merges.
 
 - **Incremental Strategy:**
-  - **Watermark (`file_last_modified`):** Uses file-level metadata captured at ingestion rather than `event_time`. Because `file_last_modified` sits outside `json_data`, Snowflake filters out already-processed files *before* unpacking JSON, and the pipeline remains immune to skewed user device clocks or late-arriving users breaking referential integrity.
+  - **Watermark (`file_last_modified`):** Uses file-level metadata captured at ingestion rather than `event_time`. Because `file_last_modified` sits outside `json_data`, Snowflake filters out already-processed files _before_ unpacking JSON, and the pipeline remains immune to skewed user device clocks or late-arriving users breaking referential integrity.
   - **Staging (`base_amplitude__base`, `append`):** Intentionally materialised as an incremental `append` table so Snowflake unpacks raw `VARIANT` JSON once for all downstream models, allowing `stg_amplitude__base` and `int_amplitude__fact_events` to remain lightweight views. Relies on a `unique` test on `uuid` as the duplicate-load safety net.
   - **Intermediate (`int_amplitude__dim_user`, SCD Type 1 `merge`):** Merges on `amplitude_id` so returning users update in place without scanning full history. Uses `QUALIFY ROW_NUMBER()` (ordered by `file_last_modified desc, event_time desc`) to keep one latest row per user per batch so Snowflake `MERGE` does not fail on duplicate keys.
   - **Marts (`session_aggregations`, `merge`):** Materialised incrementally on `session_key` so BI queries do not re-aggregate full history. To handle **midnight-crossing sessions** across daily 24-hour extracts, the incremental filter identifies any `session_id` receiving new events, pulls its full event history from `int_amplitude__fact_events`, and recalculates the complete session before merging.
@@ -151,5 +152,4 @@ The transformation layer was also built in **dbt** across `staging`, `intermedia
   - **Warning-Level Singular Test (`dbt/tests/assert_no_anomalous_sessions.sql`):** Configured with `severity = 'warn'` to flag likely bot bursts (more than 10 events in 0 minutes) and sessions lasting over 24 hours, alerting on real-world web noise without breaking daily pipeline runs.
   - **QA Investigation & Verification:** Investigated 1,737 multi-event sessions showing `0.0` minutes duration by testing three hypotheses (formula bug, duplicate UUIDs, and sub-second bounces). Confirmed zero bugs or duplicates: all were sub-second page-load bursts (under 760ms) rounded to `0.0` by Snowflake's whole-second `DATEDIFF('second')`. Incremental runs were also verified beyond passing tests by inspecting Compiled SQL (`is_incremental()` filters active with explicit `src`/`existing` aliases) and reconciling exact row and event counts across every layer.
 
-*(Note: The `dbt/` folder contains all of the model and test scripts with the full SQL and comments for more detail.)*
-```
+_(Note: The `dbt/` folder contains all of the model and test scripts with the full SQL and comments for more detail.)_
