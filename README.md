@@ -2,9 +2,28 @@
 
 ## Project Overview
 
-Amplitude is a product analytics platform that tracks user interactions and behavior across digital products. The aim of this project is to capture and model usage data from the company’s Data School website.
+Amplitude is a product analytics platform that tracks user interactions and behaviour across digital products. The aim of this project is to capture, ingest, and model daily usage data from the Data School website into analytics-ready objects.
 
-This end-to-end ELT pipeline extracts daily event data from Amplitude via its Export API, uploads it to an AWS S3 bucket, and automatically ingests it into Snowflake via Snowpipe. The ingestion workflow is modularised in Python and orchestrated daily using Kestra. Once raw JSON files land in Snowflake, an automated medallion-style transformation pipeline uses Streams, Stored Procedures, and Tasks to incrementally build analytics-ready fact, dimension, and session aggregation tables.
+This end-to-end ELT pipeline extracts daily event data from Amplitude via its Export API, uploads it to an encrypted AWS S3 bucket, and automatically ingests it into Snowflake via Snowpipe. The Python ingestion workflow is modularised and orchestrated daily using Kestra. Once raw JSON files land in Snowflake, the data is incrementally transformed into analytics-ready fact, dimension, and session aggregation tables using two approaches: a **native Snowflake pipeline** (Streams, Stored Procedures, and Tasks) and a **dbt transformation layer** (`staging`, `intermediate`, and `marts`) with automated data testing and documentation.
+
+### Tech Stack
+
+- **Extraction & Loading:** Python (`requests`, `boto3`, `logging`), Amplitude Export API
+- **Cloud Storage & Security:** AWS S3 (SSE-KMS encryption), IAM Policies & Roles, S3 Event Notifications
+- **Orchestration:** Kestra (Dockerised `python:slim` workflow, KV Store secrets), Snowflake Tasks
+- **Data Warehousing & Ingestion:** Snowflake (`VARIANT` JSON parsing, External Stages, Snowpipe, Streams, Stored Procedures)
+- **Transformation & Testing:** dbt (incremental `append` & `merge` models, `dbt_utils`, `codegen`, generic & singular tests)
+
+### Pipeline Architecture
+
+```mermaid
+flowchart LR
+    A[Amplitude Export API] -->|Python Extract| B[AWS S3<br/>SSE-KMS]
+    K[Kestra<br/>Daily 09:15 UK] -.->|Orchestrates| A
+    B -->|S3 Event Notification<br/>Snowpipe| C[(Snowflake<br/>Raw Table)]
+    C -->|Streams & Tasks<br/>09:30 UK| D[Snowflake Native<br/>Base → Silver → Gold]
+    C -->|dbt Incremental Models| E[dbt Pipeline<br/>Staging → Intermediate → Marts]
+    E -->|Generic & Singular Tests| F[(Analytics-Ready<br/>Session Mart)]
 
 ---
 
@@ -42,11 +61,11 @@ Instead of hardcoded values, the script is designed for automated daily runs and
 
 The loading phase transfers the extracted local JSON files into a secure AWS S3 bucket, and loads them into Snowflake, ready for the transformation stage. The process consists of three main stages:
 
-- **AWS Bucket Setup:** 
+- **AWS Bucket Setup:**
   - **Storage & Security:** Created an AWS S3 bucket to store the raw Amplitude data, secured with Server-Side Encryption using an AWS Key Management Service (SSE-KMS) key.
   - **Access Management:** Configured IAM Policies to grant specific Read/Write/List permissions. Created an IAM User with access keys (stored securely in the `.env` file and Kestra's KV Store) for the Python script, and an IAM Role to establish a trust relationship with Snowflake.
 
-- **Python Loading Script (`modules/load_function.py`):** 
+- **Python Loading Script (`modules/load_function.py`):**
   - **Automated Uploads:** Uses the `boto3` library to securely connect to AWS. The script iterates through the local `raw_json` directory and pushes each file to the S3 bucket.
   - **Safe Cleanup & Logging:** Wrapped in `try/except` blocks, the script only deletes the local JSON files if the S3 upload is successful. Every step is tracked via the `logging` module in case debugging is required.
   - *(Note: The `modules/load_function.py` file contains line-by-line comments to help understand exactly how the code works.)*
@@ -55,7 +74,7 @@ The loading phase transfers the extracted local JSON files into a secure AWS S3 
   - **Storage Integration:** Created a `STORAGE INTEGRATION` to link Snowflake to S3. To secure the connection, the generated Snowflake External ID was passed back into the AWS IAM Role's Trust Policy.
   - **External Stage:** Set up an external `STAGE` acting as a secure portal to the S3 bucket. A custom `FILE_FORMAT` was applied to properly parse the JSON data (e.g., stripping outer arrays).
   - **Raw Table & Snowpipe Setup:** Created a raw landing table utilising Snowflake's VARIANT data type to hold the raw JSON payload alongside metadata columns (file_name, file_row_number, and file_last_modified). After validating the load with an initial COPY INTO test, automated ingestion was configured via a Snowpipe.
- 
+
 ---
 
 ## Code Modularisation
@@ -81,10 +100,10 @@ To orchestrate the pipeline, daily scheduling and event-driven ingestion were co
 - **Snowflake Snowpipe:**
   - **Auto-Ingest Pipe:** Created with `auto_ingest = true` to continuously load new JSON files from the external stage into the `raw` table.
   - **AWS S3 Event Notifications:** Configured S3 bucket notifications (`s3:ObjectCreated:*` filtered to `.json` files) to publish directly to Snowflake's SQS notification channel, triggering ingestion within seconds while deduplicating previously loaded filenames.
- 
+
 ---
 
-## Transform Stage
+## Transform Stage (Snowflake)
 
 Once the raw JSON payloads lands in Snowflake via Snowpipe, an automated medallion-style pipeline (`amplitude_transformation.sql`) incrementally transforms the data from raw events into analytics-ready session metrics. All layers are materialised as physical tables rather than views so that Snowflake Streams can be used to track row-level changes and downstream queries never re-parse raw JSON.
 
@@ -107,4 +126,30 @@ Once the raw JSON payloads lands in Snowflake via Snowpipe, an automated medalli
   - **Chained Execution:** Automated via three dependent Snowflake Tasks: `run_base_refresh` runs daily at `09:30` UK time (`USING CRON 30 9 * * * Europe/London`), followed sequentially by `run_silver_refresh` and `run_gold_refresh` via `AFTER` dependencies.
   - **Zero-Waste Compute:** Every task is guarded by `WHEN system$stream_has_data(...)`, skipping execution without spinning up the warehouse whenever a stream is empty. Verified via `TASK_HISTORY()`, full end-to-end daily runs complete in ~17 seconds, while empty runs register as `SKIPPED` at zero compute cost.
 
-*(Note: The `amplitude_transformation.sql` script contains the full SQL for more detail.)*
+*(Note: The `snowflake_transformation.sql` script contains the full SQL for more detail.)*
+
+---
+
+## Transform Stage (dbt)
+
+The transformation layer was also built in **dbt** across `staging`, `intermediate`, and `marts` layers to make use of modular SQL, version-controlled transformations, automated testing, and centralised documentation.
+
+- **Architecture & Modelling:**
+  - **Split Staging (`base_amplitude__base` → `stg_amplitude__base`):** Separated raw JSON unpacking and type casting (`base`) from cleaning and standardisation rules (`stg`, which strips the `[Amplitude]` prefix into lowercase `snake_case` `event_type` values and converts literal `'EMPTY'` strings to `NULL`). `session_id` is kept nullable in staging because Amplitude legitimately logs background and out-of-session events.
+  - **Intermediate Layer (`int_amplitude__fact_events` & `int_amplitude__dim_user`):** Built an event-level fact view and a user dimension table keyed on `amplitude_id` (stitching anonymous and logged-in activity consistently without coalescing `user_id`). PII (`user_id` emails and `ip_address`) is intentionally kept in `dim_user` and excluded from `fact_events` and `marts`, where analysts can join back on `amplitude_id` if required.
+  - **Marts Layer (`session_aggregations`):** Aggregates events into session-level metrics (`event_count`, `session_start_time`, `session_end_time`, `session_duration_minutes`) joined with user location (`country`, `city`). Uses a composite surrogate key (`session_key`) hashed from `(session_id, amplitude_id, device_type)` via `dbt_utils.generate_surrogate_key` to prevent cross-user millisecond `session_id` collisions and handle `NULL` device types safely in tests and merges.
+
+- **Incremental Strategy:**
+  - **Watermark (`file_last_modified`):** Uses file-level metadata captured at ingestion rather than `event_time`. Because `file_last_modified` sits outside `json_data`, Snowflake filters out already-processed files *before* unpacking JSON, and the pipeline remains immune to skewed user device clocks or late-arriving users breaking referential integrity.
+  - **Staging (`base_amplitude__base`, `append`):** Intentionally materialised as an incremental `append` table so Snowflake unpacks raw `VARIANT` JSON once for all downstream models, allowing `stg_amplitude__base` and `int_amplitude__fact_events` to remain lightweight views. Relies on a `unique` test on `uuid` as the duplicate-load safety net.
+  - **Intermediate (`int_amplitude__dim_user`, SCD Type 1 `merge`):** Merges on `amplitude_id` so returning users update in place without scanning full history. Uses `QUALIFY ROW_NUMBER()` (ordered by `file_last_modified desc, event_time desc`) to keep one latest row per user per batch so Snowflake `MERGE` does not fail on duplicate keys.
+  - **Marts (`session_aggregations`, `merge`):** Materialised incrementally on `session_key` so BI queries do not re-aggregate full history. To handle **midnight-crossing sessions** across daily 24-hour extracts, the incremental filter identifies any `session_id` receiving new events, pulls its full event history from `int_amplitude__fact_events`, and recalculates the complete session before merging.
+
+- **Testing, Documentation & QA:**
+  - **DRY Documentation:** Scaffolded model YAML files using `codegen` and linked all layers to a single `_amplitude__docs.md` file via `{{ doc(...) }}` blocks so column descriptions only need updating in one place.
+  - **Layered Generic Tests:** Applied fail-fast raw JSON checks at Source, `not_null` on `file_last_modified` in `base` (guarding the incremental watermark without duplicating all staging tests), `unique` and `not_null` on primary and surrogate keys (`uuid`, `amplitude_id`, `session_key`), `relationships` tests across intermediate and marts back to `dim_user`, and `not_null` on `session_id` in marts to guard the SQL filter against accidental removal.
+  - **Warning-Level Singular Test (`dbt/tests/assert_no_anomalous_sessions.sql`):** Configured with `severity = 'warn'` to flag likely bot bursts (more than 10 events in 0 minutes) and sessions lasting over 24 hours, alerting on real-world web noise without breaking daily pipeline runs.
+  - **QA Investigation & Verification:** Investigated 1,737 multi-event sessions showing `0.0` minutes duration by testing three hypotheses (formula bug, duplicate UUIDs, and sub-second bounces). Confirmed zero bugs or duplicates: all were sub-second page-load bursts (under 760ms) rounded to `0.0` by Snowflake's whole-second `DATEDIFF('second')`. Incremental runs were also verified beyond passing tests by inspecting Compiled SQL (`is_incremental()` filters active with explicit `src`/`existing` aliases) and reconciling exact row and event counts across every layer.
+
+*(Note: The `dbt/` folder contains all of the model and test scripts with the full SQL and comments for more detail.)*
+```
