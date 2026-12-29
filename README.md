@@ -18,8 +18,7 @@ This end-to-end ELT pipeline extracts daily event data from Amplitude via its Ex
 
 ```mermaid
 flowchart LR
-    K["Kestra<br/>(Daily 09:15 UTC)"] -.->|"Triggers daily"| A
-    A["Amplitude Export API"] -->|"Extract & upload<br/>(Python)"| B["AWS S3<br/>(Encrypted)"]
+    A["Amplitude Export API"] -->|"Extract & upload<br/>(Python, triggered daily via Kestra)"| B["AWS S3<br/>(Encrypted)"]
     B -->|"Auto-ingest<br/>(Snowpipe)"| C[("Snowflake<br/>Raw Table")]
     C -->|"Transform<br/>(Streams & Tasks)"| D["Snowflake Native<br/>Base -> Silver -> Gold"]
     C -->|"Transform & test<br/>(dbt)"| E["dbt Models<br/>Staging -> Intermediate -> Marts"]
@@ -29,16 +28,9 @@ flowchart LR
 
 ## Local Setup
 
-**1. Clone the Repository**
-I created the repository on GitHub, cloned it locally using **GitHub Desktop**, and opened the project directly into VS Code from the GitHub Desktop interface.
-
-**2. Environment Setup (PowerShell)**
-I opened a PowerShell terminal in VS Code to create a virtual environment and installed the required dependencies.
-
-**3. Configuration & Security**
-I then created a .env file in the root folder and added the necessary credentials (AMP and AWS credentials).
-
-I ensured the .gitignore file included the raw_json, logs/ and .env files.
+- **Clone the Repository:** The repository was created on GitHub, cloned locally using **GitHub Desktop**, and opened directly in VS Code.
+- **Environment Setup (PowerShell):** A Python virtual environment (`.venv`) was created via a PowerShell terminal in VS Code, and the required dependencies were installed from `requirements.txt`.
+- **Configuration & Security:** A `.env` file was added to the root directory to store the Amplitude and AWS credentials, and `.gitignore` was updated to exclude `raw_json/`, `logs/`, and `.env`.
 
 ---
 
@@ -49,8 +41,8 @@ The extraction script (`modules/extract_function.py`) is responsible for retriev
 Instead of hardcoded values, the script is designed for automated daily runs and features error handling. The extraction process is broken down into the following sections:
 
 - **Dynamic Date Configuration:** The script calculates a midnight-to-midnight time range for the previous day, generating file labels that combine the data's date and the extraction timestamp.
-- **API Request & Retry Logic:** Connects to the Export API using HTTP Basic Authentication. It features a `while` loop with doubling backoff to handle rate limits (429) and server errors (500+), and exiting if no data exists for the selected time range (404).
-- **Data Unpacking & Decompression:** Amplitude returns a compressed ZIP containing nested, dynamically named folders with `.gz` files. The script downloads the ZIP, saved and unpacks it into a temporary directory, loops through the nested folders, and decompresses the binary `.gz` files into `.json` formats. The temporary directory is cleaned up after the JSONs have been extracted safely.
+- **API Request & Retry Logic:** Connects to the Export API using HTTP Basic Authentication. It features a `while` loop with doubling backoff to handle rate limits (429) and server errors (500+), and exits if no data exists for the selected time range (404).
+- **Data Unpacking & Decompression:** Amplitude returns a compressed ZIP containing nested, dynamically named folders with `.gz` files. The script downloads the ZIP, saves and unpacks it into a temporary directory, loops through the nested folders, and decompresses the binary `.gz` files into `.json` formats.
 - **Logging & Cleanup:** Every API attempt, status code, and file extraction is recorded with a timestamp in a local `logs/` directory for full auditability. Upon successful extraction, the script automatically deletes the temporary directories and leftover compressed files.
 
 _(Note: The `modules/extract_function.py` file contains line-by-line comments to help understand exactly how the code works.)_
@@ -73,13 +65,13 @@ The loading phase transfers the extracted local JSON files into a secure AWS S3 
 - **Snowflake Integration:**
   - **Storage Integration:** Created a `STORAGE INTEGRATION` to link Snowflake to S3. To secure the connection, the generated Snowflake External ID was passed back into the AWS IAM Role's Trust Policy.
   - **External Stage:** Set up an external `STAGE` acting as a secure portal to the S3 bucket. A custom `FILE_FORMAT` was applied to properly parse the JSON data (e.g., stripping outer arrays).
-  - **Raw Table & Snowpipe Setup:** Created a raw landing table utilising Snowflake's VARIANT data type to hold the raw JSON payload alongside metadata columns (file_name, file_row_number, and file_last_modified). After validating the load with an initial COPY INTO test, automated ingestion was configured via a Snowpipe.
+  - **Raw Table & Snowpipe Setup:** Created a raw landing table utilising Snowflake's `VARIANT` data type to hold the raw JSON payload alongside metadata columns (`file_name`, `file_row_number`, and `file_last_modified`). After validating the load with an initial `COPY INTO` test, automated ingestion was configured via a Snowpipe.
 
 ---
 
 ## Code Modularisation
 
-Once the standalone extract and load scripts were tested, the code was split into reusable modules inside the modules/ folder and managed by a central controller (main.py). At runtime, main.py loads the required credentials, sets the previous day's midnight-to-midnight timestamps, initialises logging, and routes each step of the pipeline using True/False checks. The reusable modules are:
+Once the standalone extract and load scripts were tested, the code was split into reusable modules inside the `modules/` folder and managed by a central controller (`main.py`). At runtime, `main.py` loads the required credentials, sets the previous day's midnight-to-midnight timestamps, initialises logging, and routes each step of the pipeline using True/False checks. The reusable modules are:
 
 - **`modules/setup_logging.py`:** Configures a shared root logger that outputs timestamped logs to both the terminal and a local `logs/` directory.
 - **`modules/s3_check.py`:** Checks the S3 bucket before extraction begins. If files for the target date already exist, the script logs the finding and exits early (`sys.exit(0)`) to prevent redundant API calls and duplicate uploads.
@@ -93,9 +85,9 @@ Once the standalone extract and load scripts were tested, the code was split int
 To orchestrate the pipeline, daily scheduling and event-driven ingestion were configured across Kestra and Snowflake:
 
 - **Kestra Workflow:**
-  - **Schedule & Namespace:** Configured in the `amplitude` namespace to run automatically every day at `09:15` UK time (`cron: "15 9 * * *"`, `Europe/London`), landing fresh files in S3 and Snowpipe ahead of the `09:30` Snowflake transformation tasks.
+  - **Daily Schedule:** Configured to run automatically every day at `09:15` UTC (`cron: "15 9 * * *"`), landing fresh files in S3 and Snowpipe ahead of the `09:30` Snowflake transformation tasks.
   - **Containerised Execution:** Clones the `main` branch from GitHub into a clean working directory, spins up an isolated `python:slim` Docker container, installs dependencies from `requirements.txt`, and executes `python main.py`.
-  - **Secrets Management:** All Amplitude and AWS credentials are stored encrypted in Kestra's namespace KV Store and injected as environment variables at runtime.
+  - **Secrets Management:** All Amplitude and AWS credentials are stored encrypted in Kestra's Key-Value (KV) Store and loaded from environment variables at runtime.
 
 - **Snowflake Snowpipe:**
   - **Auto-Ingest Pipe:** Created with `auto_ingest = true` to continuously load new JSON files from the external stage into the `raw` table.
@@ -105,7 +97,7 @@ To orchestrate the pipeline, daily scheduling and event-driven ingestion were co
 
 ## Transform Stage (Snowflake)
 
-Once the raw JSON payloads lands in Snowflake via Snowpipe, an automated medallion-style pipeline (`amplitude_transformation.sql`) incrementally transforms the data from raw events into analytics-ready session metrics. All layers are materialised as physical tables rather than views so that Snowflake Streams can be used to track row-level changes and downstream queries never re-parse raw JSON.
+Once the raw JSON payloads land in Snowflake via Snowpipe, an automated medallion-style pipeline (`snowflake_transformation.sql`) incrementally transforms the data from raw events into analytics-ready session metrics. All layers are materialised as physical tables rather than views so that Snowflake Streams can be used to track row-level changes and downstream queries never re-parse raw JSON.
 
 - **Base Layer (`raw` → `amplitude_base`):**
   - **Incremental Ingestion:** Tracked by `raw_stream` and processed via the `base_refresh()` stored procedure, ensuring late-arriving records are captured and processed once without relying on brittle timestamp filters.
@@ -114,7 +106,7 @@ Once the raw JSON payloads lands in Snowflake via Snowpipe, an automated medalli
 
 - **Silver Layer (`amplitude_base` → `fact_events` & `dim_user`):**
   - **Multi-Table Stream Consumption:** Driven by `base_stream` and `silver_refresh()`. Incoming records are first staged in a temporary table (`base_stream_temp`) so a single stream batch can populate both Silver tables.
-  - **Event Fact Table (`fact_events`):** Loaded via an `MERGE` (`WHEN NOT MATCHED THEN INSERT`) keyed on `uuid` to avoid duplicate file uploads. Stores `device_type` and `os_name` at the event grain so multi-device users do not overwrite historical device context, and standardises literal `'EMPTY'` strings in `initial_referring_domain` into true `NULL`s using `NULLIF`.
+  - **Event Fact Table (`fact_events`):** Loaded via a `MERGE` (`WHEN NOT MATCHED THEN INSERT`) keyed on `uuid` to avoid duplicate file uploads. Stores `device_type` and `os_name` at the event grain so multi-device users do not overwrite historical device context, and standardises literal `'EMPTY'` strings in `initial_referring_domain` into true `NULL`s using `NULLIF`.
   - **User Dimension Table (`dim_user`):** Keyed on `amplitude_id` and maintained via a **SCD Type 1** `MERGE`, overwriting attributes (`user_id`, `country`, `city`, `ip_address`) with each user's latest details. Uses `QUALIFY ROW_NUMBER()` to deduplicate multiple events per user within the same batch, just retaining the latest information.
   - **Identity Resolution Choice:** Uses `amplitude_id` instead of a custom `COALESCE(user_id, amplitude_id)` key. Amplitude natively stitches pre-login anonymous activity to a logged-in `user_id` under one `amplitude_id` on the same device, preventing mid-session logins from splitting a user's journey.
 
